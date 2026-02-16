@@ -1,0 +1,68 @@
+#!/bin/bash
+set -e
+
+# 1. Update Kernel Limits (Updated for 2026 standards)
+echo "Setting system limits..."
+cat <<EOT | sudo tee -a /etc/sysctl.conf
+vm.max_map_count=524288
+fs.file-max=131072
+EOT
+sudo sysctl -p
+
+cat <<EOT | sudo tee -a /etc/security/limits.conf
+sonar   -   nofile   131072
+sonar   -   nproc    8192
+EOT
+
+# 2. Install Java 17 and Dependencies
+sudo apt-get update
+sudo apt-get install -y openjdk-17-jdk wget unzip curl gnupg2
+
+# 3. PostgreSQL 16 Setup
+sudo install -d /usr/share/postgresql-common/pgdg
+curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /usr/share/postgresql-common/pgdg/postgresql.gpg
+echo "deb [signed-by=/usr/share/postgresql-common/pgdg/postgresql.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+sudo apt-get update && sudo apt-get install -y postgresql-16
+sudo systemctl enable postgresql --now
+
+# 4. Database Config
+sudo -u postgres psql -c "CREATE USER sonar WITH PASSWORD 'admin123';"
+sudo -u postgres psql -c "CREATE DATABASE sonarqube OWNER sonar;"
+
+# 5. Download Latest 2026.1 LTA
+# Note: Binaries moved to 'sonarqube-server' naming in latest docs
+cd /tmp
+wget https://binaries.sonarsource.com/Distribution/sonarqube/sonarqube-2026.1.0.zip
+sudo unzip -o sonarqube-2026.1.0.zip -d /opt/
+sudo mv /opt/sonarqube-2026.1.0 /opt/sonarqube
+
+# 6. Permissions & Service
+sudo groupadd -f sonar
+sudo useradd -c "SonarQube" -d /opt/sonarqube -g sonar -s /bin/bash sonar || true
+sudo chown -R sonar:sonar /opt/sonarqube
+
+# Create Systemd Service
+cat <<EOT | sudo tee /etc/systemd/system/sonarqube.service
+[Unit]
+Description=SonarQube 2026 service
+After=syslog.target network.target postgresql.service
+
+[Service]
+Type=forking
+ExecStart=/opt/sonarqube/bin/linux-x86-64/sonar.sh start
+ExecStop=/opt/sonarqube/bin/linux-x86-64/sonar.sh stop
+User=sonar
+Group=sonar
+Restart=always
+LimitNOFILE=131072
+LimitNPROC=8192
+
+[Install]
+WantedBy=multi-user.target
+EOT
+
+sudo systemctl daemon-reload
+sudo systemctl enable sonarqube
+sudo systemctl start sonarqube
+
+echo "Installation complete. Wait 1 min, then check http://your_ip:9000"

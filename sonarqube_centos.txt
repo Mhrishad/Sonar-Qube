@@ -1,0 +1,170 @@
+#!/bin/bash
+set -euo pipefail
+
+# ====== CONFIG ======
+SONAR_VERSION="26.2.0.119303"   # Latest Community Build (Feb 2026)
+SONAR_ZIP="sonarqube-${SONAR_VERSION}.zip"
+SONAR_URL="https://binaries.sonarsource.com/Distribution/sonarqube/${SONAR_ZIP}"
+
+SONAR_HOME="/opt/sonarqube"
+SONAR_USER="sonar"
+SONAR_GROUP="sonar"
+
+DB_NAME="sonarqube"
+DB_USER="sonar"
+DB_PASS="admin123"             # CHANGE THIS
+
+NGINX_SERVER_NAME="sonarqube.groophy.in"
+# ====================
+
+echo "--- Updating system & installing dependencies ---"
+sudo dnf -y update
+sudo dnf -y install wget curl unzip zip tar gnupg2 \
+  java-17-openjdk java-17-openjdk-devel \
+  nginx policycoreutils-python-utils
+
+echo "--- Kernel/sysctl tweaks for SonarQube (Elasticsearch) ---"
+sudo tee /etc/sysctl.d/99-sonarqube.conf >/dev/null <<'EOF'
+vm.max_map_count=262144
+fs.file-max=65536
+EOF
+sudo sysctl --system
+
+echo "--- User limits for SonarQube ---"
+sudo tee /etc/security/limits.d/99-sonarqube.conf >/dev/null <<EOF
+${SONAR_USER}   -   nofile   65536
+${SONAR_USER}   -   nproc    4096
+EOF
+
+echo "--- Installing PostgreSQL 16 (PGDG) ---"
+sudo dnf -y install https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-x86_64/pgdg-redhat-repo-latest.noarch.rpm
+sudo dnf -y module disable postgresql || true
+sudo dnf -y install postgresql16-server postgresql16-contrib
+
+echo "--- Initializing & starting PostgreSQL 16 ---"
+sudo /usr/pgsql-16/bin/postgresql-16-setup initdb
+sudo systemctl enable --now postgresql-16
+
+echo "--- Creating database & user ---"
+sudo -iu postgres psql -v ON_ERROR_STOP=1 <<EOF
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${DB_USER}') THEN
+    CREATE USER ${DB_USER} WITH PASSWORD '${DB_PASS}';
+  END IF;
+END\$\$;
+
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_database WHERE datname = '${DB_NAME}') THEN
+    CREATE DATABASE ${DB_NAME} OWNER ${DB_USER};
+  END IF;
+END\$\$;
+
+GRANT ALL PRIVILEGES ON DATABASE ${DB_NAME} TO ${DB_USER};
+EOF
+
+echo "--- Installing SonarQube Community Build ${SONAR_VERSION} ---"
+sudo groupadd -f "${SONAR_GROUP}"
+if ! id -u "${SONAR_USER}" >/dev/null 2>&1; then
+  sudo useradd -r -g "${SONAR_GROUP}" -d "${SONAR_HOME}" -s /bin/bash -c "SonarQube User" "${SONAR_USER}"
+fi
+
+sudo mkdir -p "${SONAR_HOME}"
+cd /tmp
+sudo rm -f "${SONAR_ZIP}"
+wget -q "${SONAR_URL}" -O "${SONAR_ZIP}"
+
+sudo rm -rf /tmp/sonarqube-extract
+sudo mkdir -p /tmp/sonarqube-extract
+sudo unzip -q -o "${SONAR_ZIP}" -d /tmp/sonarqube-extract
+
+TOPDIR="$(sudo find /tmp/sonarqube-extract -maxdepth 1 -type d -name 'sonarqube-*' | head -n 1)"
+sudo rm -rf "${SONAR_HOME:?}/"*
+sudo mv "${TOPDIR}/"* "${SONAR_HOME}/"
+
+# Runtime dirs outside install path (easier upgrades)
+sudo mkdir -p /var/sonarqube/data /var/sonarqube/temp /var/sonarqube/logs
+sudo chown -R "${SONAR_USER}:${SONAR_GROUP}" "${SONAR_HOME}" /var/sonarqube
+
+echo "--- Configuring SonarQube ---"
+sudo tee "${SONAR_HOME}/conf/sonar.properties" >/dev/null <<EOF
+sonar.jdbc.username=${DB_USER}
+sonar.jdbc.password=${DB_PASS}
+sonar.jdbc.url=jdbc:postgresql://localhost/${DB_NAME}
+
+sonar.web.host=0.0.0.0
+sonar.web.port=9000
+
+sonar.path.data=/var/sonarqube/data
+sonar.path.temp=/var/sonarqube/temp
+sonar.path.logs=/var/sonarqube/logs
+
+# Tune based on RAM (example ok for small VPS)
+sonar.search.javaOpts=-Xmx512m -Xms512m -XX:+HeapDumpOnOutOfMemoryError
+
+sonar.log.level=INFO
+EOF
+
+echo "--- Creating systemd service ---"
+sudo tee /etc/systemd/system/sonarqube.service >/dev/null <<EOF
+[Unit]
+Description=SonarQube service
+After=network.target postgresql-16.service
+Wants=postgresql-16.service
+
+[Service]
+Type=forking
+User=${SONAR_USER}
+Group=${SONAR_GROUP}
+LimitNOFILE=65536
+LimitNPROC=4096
+ExecStart=${SONAR_HOME}/bin/linux-x86-64/sonar.sh start
+ExecStop=${SONAR_HOME}/bin/linux-x86-64/sonar.sh stop
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now sonarqube
+
+echo "--- Configuring Nginx reverse proxy ---"
+sudo tee /etc/nginx/conf.d/sonarqube.conf >/dev/null <<EOF
+server {
+    listen 80;
+    server_name ${NGINX_SERVER_NAME};
+
+    location / {
+        proxy_pass http://127.0.0.1:9000;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+EOF
+
+# SELinux: allow nginx to proxy to 127.0.0.1:9000
+if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" != "Disabled" ]; then
+  sudo setsebool -P httpd_can_network_connect 1
+fi
+
+sudo nginx -t
+sudo systemctl enable --now nginx
+sudo systemctl reload nginx
+
+echo "--- Firewall (if firewalld is running) ---"
+if systemctl is-active --quiet firewalld; then
+  sudo firewall-cmd --permanent --add-service=http
+  sudo firewall-cmd --reload
+fi
+
+echo
+echo "✅ Done."
+echo "Open: http://${NGINX_SERVER_NAME}/"
+echo "Logs: journalctl -u sonarqube -f"

@@ -1,0 +1,111 @@
+#!/bin/bash
+# Exit on error
+set -e
+
+echo "--- Preparing System Dependencies ---"
+# Install curl, wget, and certificates immediately
+sudo apt-get update -y
+sudo apt-get install -y wget curl ca-certificates gnupg2 zip openjdk-17-jdk
+
+echo "--- Configuring System Limits ---"
+# 1. System Limits & Kernel Tweaks
+cp /etc/sysctl.conf /root/sysctl.conf_backup
+# Use tee to append securely
+echo "vm.max_map_count=262144" | sudo tee -a /etc/sysctl.conf
+echo "fs.file-max=65536" | sudo tee -a /etc/sysctl.conf
+sudo sysctl -p
+
+cp /etc/security/limits.conf /root/sec_limit.conf_backup
+cat <<EOT | sudo tee -a /etc/security/limits.conf
+sonarqube   -   nofile   65536
+sonarqube   -   nproc    4096
+EOT
+
+echo "--- Installing PostgreSQL 16 ---"
+# 2. PostgreSQL Installation using wget (Alternative to curl)
+sudo install -d /usr/share/postgresql-common/pgdg
+wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /usr/share/postgresql-common/pgdg/postgresql.gpg
+
+echo "deb [signed-by=/usr/share/postgresql-common/pgdg/postgresql.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+
+sudo apt-get update -y
+sudo apt-get install -y postgresql-16
+sudo systemctl enable postgresql
+sudo systemctl start postgresql
+
+echo "--- Setting up Database ---"
+sudo -u postgres psql -c "CREATE USER sonar WITH PASSWORD 'admin123';"
+sudo -u postgres psql -c "CREATE DATABASE sonarqube OWNER sonar;"
+sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE sonarqube TO sonar;"
+
+echo "--- Installing SonarQube 9.9 LTS ---"
+sudo mkdir -p /opt/sonarqube
+cd /tmp
+wget -q https://binaries.sonarsource.com/Distribution/sonarqube/sonarqube-9.9.8.100196.zip
+sudo unzip -o sonarqube-9.9.8.100196.zip -d /opt/
+sudo mv /opt/sonarqube-9.9.8.100196/* /opt/sonarqube/
+sudo groupadd -f sonar
+sudo useradd -c "SonarQube - User" -d /opt/sonarqube/ -g sonar -s /bin/bash sonar || true
+sudo chown -R sonar:sonar /opt/sonarqube/
+
+echo "--- Configuring SonarQube ---"
+cat <<EOT | sudo tee /opt/sonarqube/conf/sonar.properties
+sonar.jdbc.username=sonar
+sonar.jdbc.password=admin123
+sonar.jdbc.url=jdbc:postgresql://localhost/sonarqube
+sonar.web.host=0.0.0.0
+sonar.web.port=9000
+sonar.search.javaOpts=-Xmx512m -Xms512m -XX:+HeapDumpOnOutOfMemoryError
+sonar.log.level=INFO
+sonar.path.logs=logs
+EOT
+
+cat <<EOT | sudo tee /etc/systemd/system/sonarqube.service
+[Unit]
+Description=SonarQube service
+After=syslog.target network.target postgresql.service
+
+[Service]
+Type=forking
+ExecStart=/opt/sonarqube/bin/linux-x86-64/sonar.sh start
+ExecStop=/opt/sonarqube/bin/linux-x86-64/sonar.sh stop
+User=sonar
+Group=sonar
+Restart=always
+LimitNOFILE=65536
+LimitNPROC=4096
+
+[Install]
+WantedBy=multi-user.target
+EOT
+
+sudo systemctl daemon-reload
+sudo systemctl enable SonarQube
+
+
+
+
+echo "--- Configuring Nginx ---"
+sudo apt-get install -y nginx
+cat <<EOT | sudo tee /etc/nginx/sites-available/sonarqube
+server {
+    listen 80;
+    server_name sonarqube.groophy.in;
+    location / {
+        proxy_pass http://127.0.0.1:9000;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto http;
+    }
+}
+EOT
+
+sudo ln -sf /etc/nginx/sites-available/sonarqube /etc/nginx/sites-enabled/sonarqube
+sudo rm -f /etc/nginx/sites-enabled/default
+sudo systemctl restart nginx
+
+echo "--- Setup Complete ---"
+echo "System will reboot in 10 seconds. After reboot, wait 2 mins for SonarQube to start."
+sleep 10
+sudo reboot
