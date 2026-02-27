@@ -10,7 +10,7 @@ pipeline {
 
 	    stage('Fetch code') {
             steps {
-               git branch: 'atom', url: 'https://github.com/hkhcoder/vprofile-project.git'
+               git branch: 'code_analysis', url: 'https://github.com/Mhrishad/Sonar-Qube.git'
             }
 
 	    }
